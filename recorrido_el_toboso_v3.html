@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="es"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Carrera en El Toboso</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.6.1/dist/maplibre-gl.css">
+<style>
+:root{color-scheme:dark;--bg:#14171c;--line:#333a45;--txt:#f2f3f5;--mut:#a2abb8;--go:#ffcf24}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:grid;grid-template-columns:320px 1fr;background:var(--bg);color:var(--txt);font:14px/1.45 system-ui,Segoe UI,sans-serif}
+aside{padding:20px;overflow:auto;border-right:1px solid var(--line)}h1{font-size:23px;margin:0 0 4px}p{color:var(--mut);margin:0 0 14px}
+.big{font:700 54px/1 system-ui;font-variant-numeric:tabular-nums;margin-top:18px}
+dl{display:grid;grid-template-columns:1fr auto;gap:6px;border-block:1px solid var(--line);padding:12px 0}dt{color:var(--mut)}dd{margin:0;font-variant-numeric:tabular-nums}
+button,select{background:#222831;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:9px 11px;font:inherit;cursor:pointer}
+button.on,#play{background:var(--go);border-color:var(--go);color:#191500;font-weight:700}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}input[type=range]{width:100%;accent-color:var(--go)}
+#map{height:100%;min-height:0}#msg{color:var(--go);min-height:40px}
+.wp{width:22px;height:22px;border-radius:50%;background:#fff;color:#000;font:700 11px/22px system-ui;text-align:center;cursor:grab}
+.runner{width:20px;height:20px;border-radius:50%;background:var(--go);border:4px solid #111}
+@media(max-width:760px){body{grid-template-columns:1fr;grid-template-rows:62vh auto;height:auto}#map{order:-1}}
+</style></head><body>
+<aside>
+<h1>Carrera en El Toboso</h1>
+<p>Salida y meta junto al Museo Cervantino, 3 vueltas.</p>
+<div class="big"><span id="km">0,00</span> km</div>
+<dl><dt>Vuelta</dt><dd id="lap">1 de 3</dd><dt>Tiempo</dt><dd id="time">00:00</dd><dt>Longitud de la vuelta</dt><dd id="len">sin calcular</dd><dt>Total (cartel: 5,85 km)</dt><dd id="tot">sin calcular</dd></dl>
+<div class="row"><button id="play">Iniciar</button><button id="reset">Reiniciar</button><button id="cam" class="on">Cámara sigue al corredor</button></div>
+<label>Ritmo: <b id="kmh">12</b> km/h<input id="pace" type="range" min="6" max="22" value="12"></label>
+<label>Reproducción <select id="mult"><option value="1">tiempo real</option><option value="10" selected>x10</option><option value="30">x30</option></select></label>
+<div class="row"><button id="base">Ver callejero</button><button id="b3d">Edificios 3D (OSM)</button></div>
+<hr>
+<div class="row"><button id="rev">Invertir sentido</button><button id="gpx">Exportar GPX</button></div>
+<p id="msg"></p>
+<p>Si la línea no cae sobre las calles, ajústala:</p>
+<div class="row"><button data-n="0,3">↑</button><button data-n="0,-3">↓</button><button data-n="-3,0">←</button><button data-n="3,0">→</button><button data-z="1.01">Agrandar</button><button data-z="0.99">Encoger</button><button id="refit">Ajuste automático</button></div>
+</aside>
+<div id="map"></div>
+<script src="https://unpkg.com/maplibre-gl@5.6.1/dist/maplibre-gl.js"></script>
+<script>
+const $=id=>document.getElementById(id), KEY='toboso-v2';
+// Línea azul calcada de la foto (píxeles), en orden y cerrada. Empieza en la salida.
+const T=[[625,578],[665,598],[682,622],[680,645],[650,657],[590,668],[520,690],[440,715],[370,735],[300,748],[230,765],[200,778],[197,800],[200,880],[208,960],[215,1030],[232,1065],[270,1090],[320,1120],[370,1165],[430,1225],[500,1290],[570,1340],[635,1400],[668,1415],[690,1400],[720,1345],[750,1325],[800,1318],[860,1315],[930,1325],[1000,1340],[1060,1345],[1130,1338],[1185,1338],[1200,1320],[1222,1260],[1245,1190],[1248,1120],[1235,1050],[1210,990],[1190,940],[1165,922],[1130,925],[1070,940],[1030,942],[1008,925],[990,870],[970,780],[950,710],[928,640],[885,580],[820,500],[760,440],[700,385],[665,365],[645,372],[620,395],[578,418],[567,440],[572,490],[585,540],[605,565]];
+const MUSEO=[592,548], LAT0=39.5165, LON0=-2.9970, KX=111320*Math.cos(LAT0*Math.PI/180), KY=110950;
+const ll=([x,y])=>[LON0+x/KX,LAT0+y/KY], xy=(lon,lat)=>[(lon-LON0)*KX,(lat-LAT0)*KY];
+let fit={s:.54,x:0,y:0}, inv=false, route=[], cum=[0], total=0, dist=0, running=false, last=0, follow=true;
+let saved=false;try{const v=JSON.parse(localStorage.getItem('toboso-v3'));if(v?.s){fit=v;saved=true}}catch{}
+const place=([px,py])=>[fit.x+(px-MUSEO[0])*fit.s,fit.y-(py-MUSEO[1])*fit.s];
+const raster=(url,attr,max)=>({type:'raster',tiles:[url],tileSize:256,maxzoom:max,attribution:attr});
+const map=new maplibregl.Map({container:'map',center:[LON0,LAT0],zoom:16.3,pitch:55,maxPitch:70,style:{version:8,sources:{
+ foto:raster('https://www.ign.es/wmts/pnoa-ma?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=OI.OrthoimageCoverage&STYLE=default&TILEMATRIXSET=GoogleMapsCompatible&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg','PNOA © Instituto Geográfico Nacional',19),
+ calles:raster('https://tile.openstreetmap.org/{z}/{x}/{y}.png','© OpenStreetMap',19),
+ osm:{type:'vector',url:'https://tiles.openfreemap.org/planet'}},
+ layers:[{id:'foto',type:'raster',source:'foto'},{id:'calles',type:'raster',source:'calles',layout:{visibility:'none'}}]}});
+map.addControl(new maplibregl.NavigationControl({visualizePitch:true}));
+const runner=new maplibregl.Marker({element:Object.assign(document.createElement('div'),{className:'runner'})});
+const line=c=>({type:'Feature',geometry:{type:'LineString',coordinates:c}});
+
+map.on('load',()=>{
+ map.addLayer({id:'b3d',type:'fill-extrusion',source:'osm','source-layer':'building',layout:{visibility:'none'},paint:{'fill-extrusion-color':'#d8cfc0','fill-extrusion-height':['coalesce',['get','render_height'],5],'fill-extrusion-opacity':.85}});
+ map.addSource('r',{type:'geojson',data:line([])});map.addSource('done',{type:'geojson',data:line([])});
+ const l=(id,src,color,w)=>map.addLayer({id,type:'line',source:src,layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':color,'line-width':w}});
+ l('halo','r','#06101d',10);l('rl','r','#1aa7ff',6);l('dl','done','#ffcf24',6);
+ apply();if(!saved)autoFit();
+});
+
+function apply(){
+ const p=T.map(q=>ll(place(q)));
+ const c=inv?[p[0],...p.slice(1).reverse(),p[0]]:[...p,p[0]];
+ reset();setRoute(c);
+}
+const save=()=>{try{localStorage.setItem('toboso-v3',JSON.stringify(fit))}catch{}};
+// Ajusta escala y posición hasta que la línea calcada coincida con las calles de OpenStreetMap.
+async function autoFit(){
+ $('msg').textContent='Ajustando la línea a las calles…';
+ try{
+  const q='[out:json][timeout:25];(way[highway](39.505,-3.012,39.528,-2.982);nwr[name~"Cervantino"](39.505,-3.012,39.528,-2.982););out geom;';
+  const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+  const els=(await r.json()).elements;
+  const N=600,C=3,H=N*C/2,CAP=25,g=new Float32Array(N*N).fill(CAP);
+  for(const w of els){if(!w.tags?.highway||!w.geometry)continue;
+   for(let i=1;i<w.geometry.length;i++){
+    const a=xy(w.geometry[i-1].lon,w.geometry[i-1].lat),b=xy(w.geometry[i].lon,w.geometry[i].lat),n=Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/C)+1;
+    for(let k=0;k<=n;k++){const cx=Math.round((a[0]+(b[0]-a[0])*k/n+H)/C),cy=Math.round((a[1]+(b[1]-a[1])*k/n+H)/C);
+     for(let u=-8;u<=8;u++)for(let v=-8;v<=8;v++){const X=cx+u,Y=cy+v;if(X<0||Y<0||X>=N||Y>=N)continue;const j=Y*N+X,d=Math.hypot(u,v)*C;if(d<g[j])g[j]=d}}}}
+  const S=[];T.forEach((a,i)=>{const b=T[(i+1)%T.length],n=Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/25);for(let k=0;k<n;k++)S.push([a[0]+(b[0]-a[0])*k/n-MUSEO[0],MUSEO[1]-a[1]-(b[1]-a[1])*k/n])});
+  const m=els.find(e=>/Cervantino/.test(e.tags?.name)),p=m&&(m.lat?m:m.geometry?.[0]||m.bounds&&{lat:m.bounds.minlat,lon:m.bounds.minlon});
+  const o=p?xy(p.lon,p.lat):[0,0],R=p?90:350;
+  let best={e:1e9};
+  const tryFit=(s,x,y)=>{let e=0;for(const [a,b] of S){const X=Math.round((x+a*s+H)/C),Y=Math.round((y+b*s+H)/C);e+=X<0||Y<0||X>=N||Y>=N?CAP:g[Y*N+X]}e/=S.length;if(e<best.e)best={e,s,x,y}};
+  for(let s=.40;s<=.70;s+=.01)for(let x=o[0]-R;x<=o[0]+R;x+=8)for(let y=o[1]-R;y<=o[1]+R;y+=8)tryFit(s,x,y);
+  const c={...best};for(let s=c.s-.01;s<=c.s+.01;s+=.002)for(let x=c.x-8;x<=c.x+8;x+=2)for(let y=c.y-8;y<=c.y+8;y+=2)tryFit(s,x,y);
+  fit={s:best.s,x:best.x,y:best.y};save();apply();
+  map.fitBounds(route.reduce((b,q)=>b.extend(q),new maplibregl.LngLatBounds(route[0],route[0])),{padding:50,pitch:45});
+  $('msg').textContent=`Ajustado: desviación media ${best.e.toFixed(1)} m respecto a las calles.`+(best.e>8?' Revísalo: es alta.':'');
+ }catch{$('msg').textContent='No se pudo ajustar automáticamente. Usa los botones de abajo o reintenta.'}
+}
+function setRoute(c){
+ route=c;cum=[0];
+ for(let i=1;i<c.length;i++)cum.push(cum[i-1]+new maplibregl.LngLat(...c[i-1]).distanceTo(new maplibregl.LngLat(...c[i])));
+ total=cum.at(-1)||0;
+ const km=m=>(m/1000).toFixed(2).replace('.',',')+' km';
+ $('len').textContent=total?km(total):'sin calcular';$('tot').textContent=total?km(total*3):'sin calcular';
+ map.getSource('r')?.setData(line(c));
+ if(total)runner.setLngLat(c[0]).addTo(map);else runner.remove();
+ render();
+}
+function render(){
+ const d=dist, lap=Math.min(2,Math.floor(total?d/total:0)), m=d>=total*3?total:d-lap*total;
+ $('km').textContent=(d/1000).toFixed(2).replace('.',',');$('lap').textContent=`${lap+1} de 3`;
+ const s=Math.floor(d/(+$('pace').value/3.6));$('time').textContent=String(s/60|0).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
+ if(!total)return;
+ let i=1;while(i<cum.length-1&&cum[i]<m)i++;
+ const a=route[i-1],b=route[i],t=(m-cum[i-1])/((cum[i]-cum[i-1])||1),p=[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+ runner.setLngLat(p);map.getSource('done')?.setData(line(d?[...route.slice(0,i),p]:[]));
+ if(follow&&running){
+  const want=Math.atan2((b[0]-a[0])*Math.cos(a[1]*Math.PI/180),b[1]-a[1])*180/Math.PI, now=map.getBearing();
+  map.jumpTo({center:p,bearing:now+(((want-now+540)%360)-180)*.03});
+ }
+}
+function tick(ts){
+ if(!running)return;
+ dist=Math.min(total*3,dist+Math.min((ts-last)/1000,.1)*(+$('pace').value/3.6)*+$('mult').value);last=ts;
+ render();
+ if(dist>=total*3){stop('Repetir');return}
+ requestAnimationFrame(tick);
+}
+function stop(label){running=false;$('play').textContent=label}
+function reset(){stop('Iniciar');dist=0;render()}
+$('play').onclick=()=>{if(!total)return;if(running)return stop('Continuar');if(dist>=total*3)dist=0;running=true;$('play').textContent='Pausar';if(follow)map.jumpTo({zoom:17.5,pitch:62});last=performance.now();requestAnimationFrame(tick)};
+$('reset').onclick=reset;$('pace').oninput=()=>{$('kmh').textContent=$('pace').value;render()};
+$('cam').onclick=e=>{follow=!follow;e.target.classList.toggle('on',follow)};
+$('rev').onclick=()=>{inv=!inv;apply()};
+document.querySelectorAll('[data-n]').forEach(e=>e.onclick=()=>{const [x,y]=e.dataset.n.split(',').map(Number);fit.x+=x;fit.y+=y;save();apply()});
+document.querySelectorAll('[data-z]').forEach(e=>e.onclick=()=>{fit.s*=+e.dataset.z;save();apply()});
+$('refit').onclick=autoFit;
+const vis=(id,v)=>map.setLayoutProperty(id,'visibility',v?'visible':'none');
+let streets=false,three=false;
+$('base').onclick=e=>{streets=!streets;vis('calles',streets);e.target.textContent=streets?'Ver foto aérea':'Ver callejero'};
+$('b3d').onclick=e=>{three=!three;vis('b3d',three);e.target.classList.toggle('on',three)};
+$('gpx').onclick=()=>{if(!total)return;const x=`<?xml version="1.0"?><gpx version="1.1" creator="toboso" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>${route.map(p=>`<trkpt lat="${p[1]}" lon="${p[0]}"/>`).join('')}</trkseg></trk></gpx>`;
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([x]));a.download='carrera_toboso.gpx';a.click()};
+</script></body></html>
